@@ -1,0 +1,16 @@
+{
+  "config_version": 2,
+  "group_configs": [
+    { "layer_count": 3, "anchor_x": -160, "anchor_y": -30 },
+    { "layer_count": 4, "anchor_x": 160, "anchor_y": 10 },
+    { "layer_count": 2, "anchor_x": -225, "anchor_y": -10 },
+    { "layer_count": 3, "anchor_x": 225, "anchor_y": 60 },
+    { "layer_count": 4, "anchor_x": -30, "anchor_y": -50 }
+  ],
+  "pet_x": null,
+  "pet_y": null,
+  "scale": null,
+  "background_enabled": true,
+  "window_z_order": "bottom",
+  "hotkey": ""
+}

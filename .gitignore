@@ -1,0 +1,20 @@
+# 构建产物
+build/
+dist/
+*.spec
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+env/
+
+# 用户配置文件（本地数据，不提交；运行时写入 %APPDATA%）
+pet_config.json
+
+# IDE / 编辑器
+.vscode/
+.idea/
+*.swp

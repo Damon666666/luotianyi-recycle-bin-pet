@@ -1,0 +1,4 @@
+-r requirements.txt
+pyinstaller>=6.0
+
+# Inno Setup 6+ 不是 pip 包，请到 https://jrsoftware.org/isinfo.php 手动安装
