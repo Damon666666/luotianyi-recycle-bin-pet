@@ -15,7 +15,7 @@ VERSION = "0.1.0"
 # 旧版内部标识：仅用于注册表自启动条目的迁移清理，不是显示名
 LEGACY_APP_NAME = "RecyclePet"
 
-# 发布者 / 项目链接（项目链接发布前由_自由的山猫_替换，README 已标注）
+# 发布者 / 项目链接
 PUBLISHER = "_自由的山猫_"
-PROJECT_URL = "https://github.com/<owner>/<repo>"
+PROJECT_URL = "https://github.com/Damon666666/luotianyi-recycle-bin-pet"
 COPYRIGHT = f"Copyright (c) 2026 {PUBLISHER}"

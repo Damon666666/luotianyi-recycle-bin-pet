@@ -25,7 +25,7 @@
 ; 稳定 AppId（生成一次后固定，后续版本保持不变，保证可覆盖升级）
 #define MyAppId "{{7A2B5C3D-9E4F-4A6B-8C2D-1E3F5A7B9C0D}"
 #define MyAppPublisher "_自由的山猫_"
-#define MyAppURL "https://github.com/<owner>/<repo>"
+#define MyAppURL "https://github.com/Damon666666/luotianyi-recycle-bin-pet"
 
 [Setup]
 AppId={#MyAppId}

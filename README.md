@@ -127,17 +127,16 @@ python scripts/build_installer.py      :: 产出 dist\installer\洛天依主题�
 
 - [ ] `pet_config.json`（本地用户数据，含个人屏幕坐标与自定义设置）已在 `.gitignore` 中排除——请勿手动 `git add`；如需干净仓库可先删除该文件
 - [ ] `build/`、`dist/`、`*.spec`、`__pycache__/` 均已忽略，不会进入提交
-- [ ] 填写下方占位项（发布者、项目链接、LICENSE 署名）
 - [ ] 补充截图至 `docs/screenshots/`
 - [ ] 建议在仓库 About 中注明 "AI-assisted"
 
-## 发布前需由_自由的山猫_确认的占位项
+## 项目信息（已填写）
 
-| 位置 | 当前值 | 需修改的文件 |
+| 位置 | 当前值 | 来源 |
 |---|---|---|
 | 版本号 | `0.1.0` | `src/luotianyi_pet/appinfo.py` 的 `VERSION`（打包/安装程序自动跟随） |
-| 发布者 | `_自由的山猫_`（已填写） | `src/luotianyi_pet/appinfo.py` 的 `PUBLISHER`、`installer/setup.iss` 的 `AppPublisher`、exe 属性 CompanyName |
-| 项目链接 | `https://github.com/<owner>/<repo>` | `src/luotianyi_pet/appinfo.py` 的 `PROJECT_URL`、`installer/setup.iss` 的 `AppPublisherURL/AppSupportURL` |
+| 发布者 | `_自由的山猫_` | `src/luotianyi_pet/appinfo.py` 的 `PUBLISHER`、`installer/setup.iss` 的 `AppPublisher`、exe 属性 CompanyName |
+| 项目链接 | `https://github.com/Damon666666/luotianyi-recycle-bin-pet` | `src/luotianyi_pet/appinfo.py` 的 `PROJECT_URL`、`installer/setup.iss` 的 `AppPublisherURL/AppSupportURL` |
 | LICENSE 署名 | `<_自由的山猫_>` | `LICENSE` 的 Copyright 行 |
 
 ## 许可证
