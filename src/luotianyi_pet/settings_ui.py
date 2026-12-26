@@ -27,7 +27,7 @@ from .config import (
     MAX_BAO_PER_LAYER, MAX_TOTAL_LAYERS, Z_BOTTOM, Z_TOP, GroupConfig,
     PLATE_RADIUS, SCALE_STEP, save_config,
 )
-from .hotkey import parse_hotkey_text
+from .hotkey import default_hint, hotkey_support, parse_hotkey_text
 from .layout import (
     compute_layout, derive_layer_ranges, draw_background_plate, draw_layers,
     draw_right_image, group_clip_status, layer_bounds,
@@ -46,6 +46,7 @@ CLIP_STATUS_TEXT = {
 
 ANCHOR_RANGE = (-2000, 2000)   # 锚点输入框/拖拽的取值范围
 
+# 兼容旧引用：实际文案由 hotkey.default_hint() 按运行平台动态给出
 HOTKEY_DEFAULT_HINT = "系统级全局快捷键：在任意程序中按下即可在置顶 / 置底之间切换。"
 
 
@@ -343,7 +344,7 @@ class HotkeyCaptureButton(QPushButton):
 
         mask = int(event.modifiers() & self._MOD_MASK)
         if not mask:
-            self.failed.emit("请至少按住一个修饰键（Ctrl/Alt/Shift/Win）再按主键")
+            self.failed.emit("请至少按住一个修饰键（Ctrl/Alt/Shift/Win，Linux 下 Win 为 Super/Meta）再按主键")
             event.accept()
             return
 
@@ -448,9 +449,13 @@ class SettingsWindow(QWidget):
         hk_row.addStretch()
         z_lay.addLayout(hk_row)
 
-        self.hotkey_hint = QLabel(HOTKEY_DEFAULT_HINT)
+        self.hotkey_supported, self.hotkey_unsupported_reason = hotkey_support()
+        self.hotkey_hint = QLabel(default_hint())
         self.hotkey_hint.setWordWrap(True)
         z_lay.addWidget(self.hotkey_hint)
+        if not self.hotkey_supported:
+            self.hotkey_btn.setEnabled(False)
+            self.hotkey_hint.setStyleSheet("color: #e0a23e;")
 
         left_lay.addWidget(z_box)
 
@@ -608,8 +613,9 @@ class SettingsWindow(QWidget):
         self.hotkey_clear_btn.setEnabled(bool(self.config.hotkey))
 
     def _reset_hotkey_hint(self):
-        self.hotkey_hint.setStyleSheet("color: #8a929e;")
-        self.hotkey_hint.setText(HOTKEY_DEFAULT_HINT)
+        supported, reason = hotkey_support()
+        self.hotkey_hint.setStyleSheet("color: #8a929e;" if supported else "color: #e0a23e;")
+        self.hotkey_hint.setText(default_hint() if supported else reason)
 
     def _on_hotkey_capture_failed(self, reason):
         self.hotkey_hint.setStyleSheet("color: #e0a23e;")

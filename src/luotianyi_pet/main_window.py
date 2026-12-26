@@ -12,8 +12,11 @@
 因此背景板（含圆角）、右侧大图（含动画帧）、左侧层、层间距、裁剪边界全部同步缩放，
 以桌宠中心为锚点，不跳位。
 
-用户配置：%APPDATA%\\<产品名>\\pet_config.json（见 config.py），不写入安装目录。
-开机自启动：打包后指向 .exe 本身；条目名称使用产品名（旧条目自动迁移）。
+用户配置：Windows 写入 %APPDATA%\\<产品名>\\pet_config.json；
+Linux 写入 $XDG_CONFIG_HOME/<产品名>/pet_config.json（默认 ~/.config，见 paths.py），
+不写入安装目录。
+开机自启动：Windows 用注册表 Run 项；Linux 用 XDG autostart .desktop。
+回收站：Windows 用 Shell API；Linux 按 freedesktop.org Trash 规范（见 trash.py）。
 
 依赖：pip install -r requirements.txt
 图片资源位于项目根目录 resources/ 下：
@@ -25,22 +28,23 @@
     bao.ico                 # 应用图标（托盘/窗口/设置页/打包统一使用）
 """
 
-import os
-import stat
-import shutil
-import subprocess
-import sys
+import argparse
 import ctypes
-import winreg
-from ctypes import wintypes
+import os
+import sys
 
-from PyQt5.QtCore import QPoint, QRectF, Qt, QTimer
+if sys.platform.startswith("win"):
+    from ctypes import wintypes
+
+from PyQt5.QtCore import QCoreApplication, QLibraryInfo, QPoint, QRectF, Qt, QTimer
 from PyQt5.QtGui import QIcon, QPainter, QPixmap
+from PyQt5.QtNetwork import QLocalServer, QLocalSocket
 from PyQt5.QtWidgets import (
     QApplication, QMenu, QMessageBox, QStyle, QSystemTrayIcon, QWidget,
 )
 
 from .appinfo import LEGACY_APP_NAME, PRODUCT_NAME, VERSION
+from .autostart import AutostartManager
 from .config import (
     EDGE_GAP, LAYER_WIDTH_FRACTION, RIGHT_HEIGHT_FRACTION, SCALE_MAX,
     SCALE_MIN, SCALE_STEP, SCREEN_MARGIN, WINDOW_PADDING, Z_BOTTOM, Z_TOP,
@@ -56,138 +60,47 @@ from .paths import (
     IMAGE_LONG_FRONT, load_app_icon, resource_path,
 )
 from .settings_ui import AdjustPanel, SettingsWindow
+from .trash import (
+    count_trash_items, list_trash_items, move_to_trash, open_trash,
+    permanently_delete_item,
+)
 
 
-# ---------- Windows API 相关 ----------
-CSIDL_BITBUCKET = 0x000A
+# ---------- 窗口层级（Windows 原生 SetWindowPos；其他平台用 Qt 窗口标志） ----------
+IS_WINDOWS = sys.platform.startswith("win")
 
-# 窗口层级 Win32 常量与类型安全声明：
-# 注意——ctypes 未声明 argtypes 时 HWND 参数按 32 位传递，64 位 Windows 下
-# HWND_TOPMOST(-1)/HWND_BOTTOM(1) 等常量会被截断成非法句柄值，
-# SetWindowPos 静默失败（错误码 1400）。原程序 showEvent 中的置底调用即因此从未真正生效
-# （置底实际依赖 Qt 窗口标志）。此处统一类型化，供 showEvent 与 apply_z_order 共用。
-HWND_TOPMOST = -1
-HWND_NOTOPMOST = -2
-HWND_BOTTOM = 1
-SWP_NOSIZE = 0x0001
-SWP_NOMOVE = 0x0002
-SWP_NOACTIVATE = 0x0010
+if IS_WINDOWS:
+    # 类型安全声明：ctypes 未声明 argtypes 时 HWND 参数按 32 位传递，64 位 Windows 下
+    # HWND_TOPMOST(-1)/HWND_BOTTOM(1) 等常量会被截断成非法句柄值（原程序置底因此失效）。
+    HWND_TOPMOST = -1
+    HWND_NOTOPMOST = -2
+    HWND_BOTTOM = 1
+    SWP_NOSIZE = 0x0001
+    SWP_NOMOVE = 0x0002
+    SWP_NOACTIVATE = 0x0010
 
-_user32 = ctypes.windll.user32
-_user32.SetWindowPos.argtypes = [
-    wintypes.HWND, wintypes.HWND, wintypes.INT, wintypes.INT,
-    wintypes.INT, wintypes.INT, wintypes.UINT,
-]
-_user32.SetWindowPos.restype = wintypes.BOOL
-
-def get_recycle_bin_root():
-    buf = ctypes.create_unicode_buffer(260)
-    result = ctypes.windll.shell32.SHGetSpecialFolderPathW(
-        None, buf, CSIDL_BITBUCKET, False
-    )
-    if result and buf.value:
-        return buf.value
-    return r"C:\$Recycle.Bin"
-
-
-def list_recycle_items():
-    root = get_recycle_bin_root()
-    items = []
-    if not os.path.isdir(root):
-        return items
-    try:
-        for entry in os.listdir(root):
-            subdir = os.path.join(root, entry)
-            if not os.path.isdir(subdir):
-                continue
-            try:
-                for item_name in os.listdir(subdir):
-                    if item_name.startswith("$R"):
-                        items.append(os.path.join(subdir, item_name))
-            except PermissionError:
-                continue
-    except OSError as e:
-        print(f"扫描回收站出错: {e}")
-    return items
-
-
-def count_recycle_items():
-    return len(list_recycle_items())
-
-
-def permanently_delete_item(item_path):
-    try:
-        os.chmod(item_path, stat.S_IWRITE | stat.S_IREAD)
-    except:
-        pass
-    try:
-        if os.path.isdir(item_path):
-            shutil.rmtree(item_path, onerror=lambda func, path, exc_info: (
-                os.chmod(path, stat.S_IWRITE), func(path)
-            ))
-        else:
-            os.remove(item_path)
-    except Exception as e:
-        print(f"删除失败: {item_path}, 错误: {e}")
-    info_path = item_path.replace("$R", "$I", 1)
-    try:
-        if os.path.exists(info_path):
-            if os.path.isdir(info_path):
-                shutil.rmtree(info_path, onerror=lambda func, path, exc_info: (
-                    os.chmod(path, stat.S_IWRITE), func(path)
-                ))
-            else:
-                os.remove(info_path)
-    except Exception as e:
-        print(f"删除元数据失败: {info_path}, 错误: {e}")
-
-
-class SHFILEOPSTRUCTW(ctypes.Structure):
-    _fields_ = [
-        ("hwnd", wintypes.HWND),
-        ("wFunc", ctypes.c_uint),
-        ("pFrom", ctypes.c_wchar_p),
-        ("pTo", ctypes.c_wchar_p),
-        ("fFlags", ctypes.c_ushort),
-        ("fAnyOperationsAborted", wintypes.BOOL),
-        ("hNameMappings", ctypes.c_void_p),
-        ("lpszProgressTitle", ctypes.c_wchar_p),
+    _user32 = ctypes.windll.user32
+    _user32.SetWindowPos.argtypes = [
+        wintypes.HWND, wintypes.HWND, wintypes.INT, wintypes.INT,
+        wintypes.INT, wintypes.INT, wintypes.UINT,
     ]
-
-
-def move_to_recycle_bin(paths):
-    if not paths:
-        return
-    FO_DELETE = 3
-    FOF_ALLOWUNDO = 0x40
-    FOF_NOCONFIRMATION = 0x10
-    FOF_SILENT = 0x4
-    FOF_NOERRORUI = 0x400
-    p_from = "\0".join(paths) + "\0\0"
-    op = SHFILEOPSTRUCTW()
-    op.hwnd = None
-    op.wFunc = FO_DELETE
-    op.pFrom = p_from
-    op.pTo = None
-    op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI
-    op.fAnyOperationsAborted = False
-    op.hNameMappings = None
-    op.lpszProgressTitle = None
-    ctypes.windll.shell32.SHFileOperationW(ctypes.byref(op))
+    _user32.SetWindowPos.restype = wintypes.BOOL
 
 
 # ---------- 主窗口 ----------
 class RecyclePet(QWidget):
-    # 注册表路径与自启动条目名称（条目名使用产品名）
-    REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
-    APP_NAME = PRODUCT_NAME
-
-    def __init__(self):
+    def __init__(self, ipc_server=None):
         super().__init__()
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnBottomHint | Qt.Tool)
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.setAcceptDrops(True)
         self.setWindowTitle(PRODUCT_NAME)   # 任务栏 / Alt+Tab 显示名
+        # 悬停提示：帮助发现拖动 / 右键清空 / 双击打开 / 托盘入口
+        if QApplication.platformName() == "wayland":
+            self.setToolTip("原生 Wayland 下无法移动窗口（可设置 QT_QPA_PLATFORM=xcb 使用 XWayland）\n"
+                            "右键清空回收站 · 双击打开回收站 · 托盘图标打开设置")
+        else:
+            self.setToolTip("左键拖动移动 · 右键清空回收站 · 双击打开回收站 · 托盘图标打开设置")
 
         # 加载配置：默认值取自原程序，存在用户配置文件时覆盖
         self.config = load_config()
@@ -207,7 +120,7 @@ class RecyclePet(QWidget):
         if self.config.pet_x is not None and self.config.pet_y is not None:
             self.move_to_saved_position()
 
-        self.count = count_recycle_items()
+        self.count = count_trash_items()
         self.preview_count = None
 
         self.clearing = False
@@ -222,11 +135,25 @@ class RecyclePet(QWidget):
         self.adjust_panel = None
         self.settings_window = None
 
+        # 普通模式下的直接拖动状态（左键按住移动超过阈值才视为拖动）
+        self._move_press_pos = None
+        self._move_drag_offset = None
+        self._moving = False
+
+        # 单实例 IPC 服务（Linux 桌面自定义快捷键 --toggle-z 也走这里）
+        self.ipc_server = ipc_server
+        if self.ipc_server is not None:
+            self.ipc_server.newConnection.connect(self._on_ipc_connection)
+
         # 窗口层级切换期间抑制 showEvent 的层级调用（由 apply_z_order 统一处理）
         self._suppress_show_z = False
 
-        # 系统级全局快捷键管理器（Win32 RegisterHotKey，无第三方依赖）
+        # 系统级全局快捷键管理器（Windows: Win32 RegisterHotKey；Linux: XGrabKey）
         self.hotkey_manager = GlobalHotkeyManager(self.toggle_z_order)
+        self.hotkey_supported = self.hotkey_manager.supported
+
+        # 开机自启动管理（Windows 注册表 / Linux XDG autostart）
+        self.autostart = AutostartManager(PRODUCT_NAME, LEGACY_APP_NAME, IMAGE_BAO)
 
         self.clear_timer = QTimer(self)
         self.clear_timer.timeout.connect(self.clear_next_item)
@@ -248,7 +175,8 @@ class RecyclePet(QWidget):
         self.show()
 
         # 启动时注册已保存的全局快捷键；失败仅提示，不阻止程序启动
-        if self.config.hotkey:
+        # （Wayland 等不支持应用内全局快捷键的平台跳过，设置页会给出替代方案）
+        if self.config.hotkey and self.hotkey_supported:
             ok, err = self.hotkey_manager.replace(self.config.hotkey)
             if not ok:
                 QTimer.singleShot(0, lambda e=err: QMessageBox.warning(
@@ -375,52 +303,20 @@ class RecyclePet(QWidget):
         y = max(geo.top(), min(self.config.pet_y, geo.bottom() - self.height()))
         self.move(x, y)
 
-    # ---------- 开机自启动相关方法 ----------
+    # ---------- 开机自启动（Windows 注册表 / Linux XDG autostart） ----------
     def get_startup_command(self):
-        """生成用于开机自启动的命令行字符串。"""
-        # 打包后的 exe：直接指向 exe 本身（onedir / onefile 均不指向临时解压目录）
-        if getattr(sys, 'frozen', False):
-            return f'"{sys.executable}"'
-        # 开发环境：使用 pythonw.exe 执行项目根目录的稳定入口
-        pythonw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
-        script = resource_path("回收站.py")
-        return f'"{pythonw}" "{script}"'
+        """当前平台用于开机自启动的命令行字符串（供展示/调试）。"""
+        from .autostart import startup_command
+        return startup_command()
 
     def is_startup_enabled(self):
-        """检查注册表中是否已存在自启动项（条目名 = 产品名）"""
-        try:
-            key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, self.REG_PATH, 0, winreg.KEY_READ)
-            value, _ = winreg.QueryValueEx(key, self.APP_NAME)
-            winreg.CloseKey(key)
-            return value == self.get_startup_command()
-        except FileNotFoundError:
-            return False
-        except Exception:
-            return False
+        return self.autostart.is_enabled()
 
     def enable_startup(self):
-        """添加开机自启动项（条目名 = 产品名）"""
-        try:
-            key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, self.REG_PATH, 0, winreg.KEY_SET_VALUE)
-            winreg.SetValueEx(key, self.APP_NAME, 0, winreg.REG_SZ, self.get_startup_command())
-            winreg.CloseKey(key)
-            return True
-        except Exception as e:
-            print(f"添加自启动失败: {e}")
-            return False
+        return self.autostart.enable()
 
     def disable_startup(self):
-        """移除开机自启动项"""
-        try:
-            key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, self.REG_PATH, 0, winreg.KEY_SET_VALUE)
-            winreg.DeleteValue(key, self.APP_NAME)
-            winreg.CloseKey(key)
-            return True
-        except FileNotFoundError:
-            return True
-        except Exception as e:
-            print(f"移除自启动失败: {e}")
-            return False
+        return self.autostart.disable()
 
     def toggle_startup(self, enabled):
         """切换自启动状态"""
@@ -430,22 +326,28 @@ class RecyclePet(QWidget):
             self.disable_startup()
 
     def _migrate_startup_entry(self):
-        """旧版自启动条目名称迁移：RecyclePet → 产品名（保持开关状态不变）。"""
-        try:
-            key = winreg.OpenKey(
-                winreg.HKEY_CURRENT_USER, self.REG_PATH, 0,
-                winreg.KEY_READ | winreg.KEY_SET_VALUE)
-            try:
-                winreg.QueryValueEx(key, LEGACY_APP_NAME)
-            except FileNotFoundError:
-                winreg.CloseKey(key)
-                return
-            winreg.DeleteValue(key, LEGACY_APP_NAME)
-            winreg.SetValueEx(key, self.APP_NAME, 0, winreg.REG_SZ, self.get_startup_command())
-            winreg.CloseKey(key)
-            print(f"已迁移开机自启动条目: {LEGACY_APP_NAME} -> {self.APP_NAME}")
-        except OSError as e:
-            print(f"自启动条目迁移失败: {e}")
+        """旧版自启动条目迁移（Windows: RecyclePet → 产品名；Linux: 旧 .desktop 清理）。"""
+        self.autostart.migrate_legacy()
+
+    # ---------- 单实例 IPC ----------
+    def _on_ipc_connection(self):
+        while self.ipc_server.hasPendingConnections():
+            socket = self.ipc_server.nextPendingConnection()
+            socket.readyRead.connect(lambda s=socket: self._handle_ipc_data(s))
+
+    def _handle_ipc_data(self, socket):
+        data = bytes(socket.readAll()).decode("utf-8", "replace")
+        for command in (line.strip() for line in data.splitlines()):
+            if command == "toggle-z":
+                self.toggle_z_order()
+            elif command == "show-settings":
+                if not self.isVisible():
+                    self.show()
+                self.open_settings()
+            elif command == "show":
+                if not self.isVisible():
+                    self.show()
+        socket.disconnectFromServer()
 
     # ---------- 系统托盘 ----------
     def setup_tray(self):
@@ -475,6 +377,9 @@ class RecyclePet(QWidget):
         settings_action = menu.addAction("设置")
         settings_action.triggered.connect(self.open_settings)
 
+        adjust_action = menu.addAction("调整位置/缩放…")
+        adjust_action.triggered.connect(self._enter_adjust_mode_from_tray)
+
         show_action = menu.addAction("显示/隐藏")
         show_action.triggered.connect(self.toggle_visible)
 
@@ -496,7 +401,23 @@ class RecyclePet(QWidget):
         about_action.triggered.connect(self.show_about)
 
         self.tray.setContextMenu(menu)
+        self.tray.activated.connect(self._on_tray_activated)
         self.tray.show()
+
+    def _on_tray_activated(self, reason):
+        """托盘图标激活：单击/双击打开设置页，中键切换显示，右键仍弹出菜单。"""
+        if reason in (QSystemTrayIcon.Trigger, QSystemTrayIcon.DoubleClick):
+            self.open_settings()
+        elif reason == QSystemTrayIcon.MiddleClick:
+            self.toggle_visible()
+
+    def _enter_adjust_mode_from_tray(self):
+        """托盘菜单快捷入口：直接进入桌面调整模式（拖动 / 滚轮缩放）。"""
+        if not self.isVisible():
+            self.show()
+        if self.config.pet_x is not None and self.config.pet_y is not None:
+            self.move_to_saved_position()
+        self.enter_adjust_mode()
 
     def show_about(self):
         """“关于”对话框：标题与内容使用产品名。"""
@@ -519,7 +440,7 @@ class RecyclePet(QWidget):
 
     def showEvent(self, event):
         super().showEvent(event)
-        if self._suppress_show_z:
+        if self._suppress_show_z or not IS_WINDOWS:
             return
         try:
             hwnd = int(self.winId())
@@ -574,16 +495,17 @@ class RecyclePet(QWidget):
             self.setWindowFlag(Qt.WindowStaysOnTopHint, want_top)
             if was_visible:
                 self.show()
-                try:
-                    hwnd = int(self.winId())
-                    if want_top:
-                        self._set_window_pos(hwnd, HWND_TOPMOST, SWP_NOACTIVATE)
-                    else:
-                        # 置顶/置底互斥：先移除置顶样式，再压到底层，不残留上一次属性
-                        self._set_window_pos(hwnd, HWND_NOTOPMOST, SWP_NOACTIVATE)
-                        self._set_window_pos(hwnd, HWND_BOTTOM, SWP_NOACTIVATE)
-                except:
-                    pass
+                if IS_WINDOWS:
+                    try:
+                        hwnd = int(self.winId())
+                        if want_top:
+                            self._set_window_pos(hwnd, HWND_TOPMOST, SWP_NOACTIVATE)
+                        else:
+                            # 置顶/置底互斥：先移除置顶样式，再压到底层，不残留上一次属性
+                            self._set_window_pos(hwnd, HWND_NOTOPMOST, SWP_NOACTIVATE)
+                            self._set_window_pos(hwnd, HWND_BOTTOM, SWP_NOACTIVATE)
+                    except Exception:
+                        pass
         finally:
             self._suppress_show_z = False
             self.setAttribute(Qt.WA_ShowWithoutActivating, False)
@@ -638,7 +560,7 @@ class RecyclePet(QWidget):
 
     # ---------- 回收站状态 ----------
     def refresh_count(self):
-        self.count = count_recycle_items()
+        self.count = count_trash_items()
         self.update()
 
     def next_anim_frame(self):
@@ -700,6 +622,13 @@ class RecyclePet(QWidget):
                 self._drag_offset = event.globalPos() - self.frameGeometry().topLeft()
                 event.accept()
             return
+        if event.button() == Qt.LeftButton:
+            # 普通模式直接拖动（移动超过系统阈值后生效，单击/双击不受影响）
+            self._move_press_pos = event.globalPos()
+            self._move_drag_offset = event.globalPos() - self.frameGeometry().topLeft()
+            self._moving = False
+            event.accept()
+            return
         if event.button() == Qt.RightButton:
             self.ask_clear_recycle_bin()
 
@@ -711,10 +640,35 @@ class RecyclePet(QWidget):
                 self.adjust_panel.update_info(self.x(), self.y(), self.zoom)
             event.accept()
             return
+        if (not self.adjust_mode and (event.buttons() & Qt.LeftButton)
+                and self._move_press_pos is not None):
+            if not self._moving:
+                moved = (event.globalPos() - self._move_press_pos).manhattanLength()
+                if moved < QApplication.startDragDistance():
+                    return
+                self._moving = True
+                self.setCursor(Qt.ClosedHandCursor)
+            self.move(event.globalPos() - self._move_drag_offset)
+            event.accept()
+            return
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event):
         if self.adjust_mode and event.button() == Qt.LeftButton:
+            event.accept()
+            return
+        if (not self.adjust_mode and event.button() == Qt.LeftButton
+                and self._move_press_pos is not None):
+            moved = self._moving
+            self._move_press_pos = None
+            self._move_drag_offset = None
+            self._moving = False
+            if moved:
+                self.unsetCursor()
+                self.config.pet_x, self.config.pet_y = self.x(), self.y()
+                save_config(self.config)
+                if self.settings_window is not None:
+                    self.settings_window.refresh_info()
             event.accept()
             return
         super().mouseReleaseEvent(event)
@@ -735,13 +689,9 @@ class RecyclePet(QWidget):
             self.open_recycle_bin()
 
     def open_recycle_bin(self):
-        try:
-            subprocess.Popen(["explorer", "shell:RecycleBinFolder"])
-        except OSError:
-            try:
-                os.startfile("::{645FF040-5081-101B-9F08-00AA002F954E}")
-            except:
-                pass
+        """打开系统回收站（Windows: 资源管理器；Linux: trash:// via gio/xdg-open）。"""
+        if not open_trash():
+            print("打开回收站失败：未找到可用的文件管理器入口（gio / xdg-open）")
 
     def ask_clear_recycle_bin(self):
         if self.clearing:
@@ -752,7 +702,7 @@ class RecyclePet(QWidget):
             self.start_clearing()
 
     def start_clearing(self):
-        self.clear_items = list_recycle_items()
+        self.clear_items = list_trash_items()
         if not self.clear_items:
             QMessageBox.information(self, "好吃！", "回收站已经空了。")
             return
@@ -769,7 +719,7 @@ class RecyclePet(QWidget):
             return
         item = self.clear_items.pop(0)
         permanently_delete_item(item)
-        self.count = count_recycle_items()
+        self.count = count_trash_items()
         self.update()
         if not self.clear_items:
             self.finish_clearing()
@@ -810,7 +760,7 @@ class RecyclePet(QWidget):
         self.preview_count = None
         self.update()
         if paths:
-            move_to_recycle_bin(paths)
+            move_to_trash(paths)
             self.refresh_count()
             event.acceptProposedAction()
         else:
@@ -881,12 +831,123 @@ class RecyclePet(QWidget):
             self.adjust_panel.follow_pet()
 
 
-def main():
+# ---------- Wayland 会话默认走 XWayland（窗口绝对坐标能力） ----------
+def _xcb_plugin_available():
+    """检查 Qt xcb 平台插件是否可用（兼容系统安装与 PyInstaller 打包）。"""
+    candidates = []
+    plugin_dir = QLibraryInfo.location(QLibraryInfo.PluginsPath)
+    if plugin_dir:
+        candidates.append(os.path.join(plugin_dir, "platforms", "libqxcb.so"))
+    for path in os.environ.get("QT_PLUGIN_PATH", "").split(os.pathsep):
+        if path:
+            candidates.append(os.path.join(path, "platforms", "libqxcb.so"))
+            candidates.append(os.path.join(path, "libqxcb.so"))
+    try:
+        for path in QCoreApplication.libraryPaths():
+            candidates.append(os.path.join(path, "platforms", "libqxcb.so"))
+            candidates.append(os.path.join(path, "libqxcb.so"))
+    except Exception:
+        pass
+    try:
+        import PyQt5
+        pkg_dir = os.path.dirname(PyQt5.__file__)
+        candidates.append(os.path.join(pkg_dir, "Qt5", "plugins", "platforms", "libqxcb.so"))
+    except Exception:
+        pass
+    if getattr(sys, "frozen", False):
+        base = getattr(sys, "_MEIPASS", os.path.dirname(sys.executable))
+        candidates.append(os.path.join(base, "PyQt5", "Qt5", "plugins", "platforms", "libqxcb.so"))
+    return any(os.path.exists(path) for path in candidates)
+
+
+def _select_qt_platform():
+    """Wayland 会话下默认改用 XWayland(xcb)。
+
+    本应用的移动/拖动/置底依赖窗口绝对坐标；Wayland 的 xdg_toplevel 不允许客户端
+    定位窗口，原生 Wayland 下这些功能不可用。存在 DISPLAY（XWayland）时默认切到
+    xcb；显式设置 QT_QPA_PLATFORM 时尊重用户选择（例如 wayland 或 xcb）。
+    """
+    if os.environ.get("QT_QPA_PLATFORM"):
+        return None
+    wayland_session = (bool(os.environ.get("WAYLAND_DISPLAY"))
+                       or os.environ.get("XDG_SESSION_TYPE") == "wayland")
+    display = os.environ.get("DISPLAY")
+    if not wayland_session or not display:
+        return None
+    if display.startswith(":"):
+        number = display[1:].split(".", 1)[0]
+        if number and not os.path.exists(f"/tmp/.X11-unix/X{number}"):
+            return ("Wayland 会话：未发现 XWayland 显示套接字，继续使用原生 Wayland"
+                    "（窗口定位/拖动/置底不可用）。")
+    if not _xcb_plugin_available():
+        return ("Wayland 会话：未找到 xcb 平台插件，继续使用原生 Wayland"
+                "（窗口定位/拖动/置底不可用）。")
+    os.environ["QT_QPA_PLATFORM"] = "xcb"
+    return ("Wayland 会话：使用 XWayland(xcb) 运行以支持窗口定位/拖动/置底；"
+            "设置 QT_QPA_PLATFORM=wayland 可强制原生 Wayland。")
+
+
+# ---------- 单实例与命令行（Linux 桌面自定义快捷键可执行 “启动命令 --toggle-z”） ----------
+IPC_SERVER_NAME = "luotianyi-recycle-bin-pet"
+
+
+def _send_ipc_command(command, timeout_ms=400):
+    """向已运行的实例发送单行命令；成功返回 True。"""
+    socket = QLocalSocket()
+    socket.connectToServer(IPC_SERVER_NAME)
+    if not socket.waitForConnected(timeout_ms):
+        return False
+    socket.write(command.encode("utf-8") + b"\n")
+    socket.flush()
+    socket.waitForBytesWritten(timeout_ms)
+    socket.disconnectFromServer()
+    return True
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        prog="luotianyi-recycle-bin-pet",
+        description=f"{PRODUCT_NAME} v{VERSION}（Linux 移植版）",
+    )
+    parser.add_argument(
+        "--toggle-z", action="store_true",
+        help="让已运行的实例切换窗口置顶/置底后退出；若没有实例则正常启动",
+    )
+    parser.add_argument(
+        "--show-settings", action="store_true",
+        help="让已运行的实例打开设置页后退出；若没有实例则正常启动",
+    )
+    args = parser.parse_args(argv)
+
+    platform_note = _select_qt_platform()
+    if platform_note:
+        print(platform_note, flush=True)
+
     QApplication.setAttribute(Qt.AA_EnableHighDpiScaling, True)
-    app = QApplication(sys.argv)
+    app = QApplication(sys.argv[:1])
     app.setQuitOnLastWindowClosed(False)
     app.setApplicationName(PRODUCT_NAME)
     app.setApplicationVersion(VERSION)
     app.setWindowIcon(load_app_icon())
-    pet = RecyclePet()
+
+    # 已运行实例：把命令转交过去后立即退出（避免重复托盘图标/桌宠）
+    if args.toggle_z and _send_ipc_command("toggle-z"):
+        sys.exit(0)
+    if args.show_settings and _send_ipc_command("show-settings"):
+        sys.exit(0)
+
+    server = QLocalServer()
+    if not server.listen(IPC_SERVER_NAME):
+        # 区分“已有实例”与“残留 socket”：能连上就转交，否则清理残留后重建
+        if _send_ipc_command("toggle-z" if args.toggle_z else "show-settings"):
+            sys.exit(0)
+        QLocalServer.removeServer(IPC_SERVER_NAME)
+        if not server.listen(IPC_SERVER_NAME):
+            print("警告：无法创建单实例 IPC 服务，继续启动（可能同时运行多个实例）")
+            server = None
+
+    pet = RecyclePet(ipc_server=server)
+    if args.show_settings:
+        # 没有已运行实例时也要真正打开设置页，而不是只启动桌宠
+        QTimer.singleShot(0, pet.open_settings)
     sys.exit(app.exec_())

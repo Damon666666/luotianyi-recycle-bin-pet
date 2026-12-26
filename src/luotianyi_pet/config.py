@@ -4,7 +4,8 @@
 - 渲染常量与可调参数默认值（原 回收站.py 模块级常量原样迁移，值未改动）
 - 统一 Config 对象与持久化
 
-用户配置文件位于 %APPDATA%\\<产品名>\\pet_config.json（见 paths.py），
+用户配置文件位于 %APPDATA%\\<产品名>\\pet_config.json（Windows）或
+$XDG_CONFIG_HOME/<产品名>/pet_config.json（Linux，默认 ~/.config，见 paths.py），
 开发环境与打包环境行为一致；安装目录只放只读的默认配置示例
 （config/config.example.json，运行时不读取）。
 
@@ -92,8 +93,8 @@ class Config:
 
 
 def _migrate_legacy_config():
-    """首次运行时，把旧版脚本目录（开发）或 exe 旁（打包）的 pet_config.json
-    复制到 %APPDATA% 产品名目录，保证用户既有设置不丢失。"""
+    """首次运行时，把旧版脚本目录（开发）或可执行文件旁（打包）的 pet_config.json
+    复制到用户配置目录，保证用户既有设置不丢失。"""
     if os.path.exists(CONFIG_FILE):
         return
     if getattr(sys, "frozen", False):
@@ -110,7 +111,7 @@ def _migrate_legacy_config():
 
 
 def save_config(config):
-    """把全部可调参数写入 %APPDATA% 产品名目录下的 pet_config.json。
+    """把全部可调参数写入用户配置目录下的 pet_config.json。
     分组只保存用户输入（层数/锚点/组顺序），起止层在运行时派生、不落盘。"""
     data = {
         "config_version": CONFIG_VERSION,
